@@ -1,93 +1,94 @@
-# Настройка базы данных блога
+# Database tuning for the blog API
 
-> **Одной фразой:** модель данных этого API (посты, комментарии, лайки) в настоящем
-> PostgreSQL. Я прошёл обычную лестницу — **индексы → партиции → пул соединений → реплика** —
-> и на каждом шаге измерил «до» и «после» (p95/p99) и объяснил, откуда взялась разница.
+> **In one sentence:** this API's data model (posts, comments, likes) on a real PostgreSQL. I walked
+> the usual ladder — **indexes → partitioning → connection pool → read replica** — measured
+> before and after (p95/p99) at every step, and explained where each difference comes from.
 
-| | Шаг | До | После | Почему |
+| | Step | Before | After | Why |
 |---|---|---|---|---|
-| A | **Индексы** (все чтения) | 9 запросов/с, p99 **6 033 мс** | 27 564 запросов/с, p99 **2,0 мс** | 143 тыс. страниц на запрос → 19 страниц |
-| B | **Партиции** (комментарии ×16) | p99 4,6 мс | p99 5,5 мс | чтение **не ускоряется**; выигрыш в обслуживании: VACUUM 2,7 с → 0,1 с на партицию |
-| C | **Пул** (PgBouncer) | 529 запросов/с, p99 67 мс; 500 клиентов — **отказ** | 2 187 запросов/с, p99 25 мс; 500 клиентов — **работает** | соединение PostgreSQL — это отдельный процесс |
-| D | **Реплика** (чтение) | 19 216 запросов/с, p99 11,9 мс | 31 634 запросов/с, p99 7,4 мс | у чтения появились ещё 2 ядра |
-| E | **Цена индексов** (запись) | 14 264 вставок/с | 9 587 вставок/с | каждый индекс замедляет каждую запись |
+| A | **Indexes** (all reads) | 9 queries/s, p99 **6 033 ms** | 27 564 queries/s, p99 **2.0 ms** | 143 K pages per query → 19 pages |
+| B | **Partitioning** (comments ×16) | p99 4.6 ms | p99 5.5 ms | reads do **not** get faster; the gain is maintenance: VACUUM 2.7 s → 0.1 s per partition |
+| C | **Pooling** (PgBouncer) | 529 queries/s, p99 67 ms; 500 clients — **refused** | 2 187 queries/s, p99 25 ms; 500 clients — **works** | a PostgreSQL connection is a separate process |
+| D | **Read replica** | 19 216 queries/s, p99 11.9 ms | 31 634 queries/s, p99 7.4 ms | reads get 2 more cores |
+| E | **The price of indexes** (writes) | 14 264 inserts/s | 9 587 inserts/s | every index slows every write |
 
-Сырые результаты: [`results/summary.md`](results/summary.md), планы:
-[`results/explain/`](results/explain), условия: [`results/environment.txt`](results/environment.txt).
+Raw results: [`results/summary.md`](results/summary.md), plans:
+[`results/explain/`](results/explain), conditions: [`results/environment.txt`](results/environment.txt).
 
 ---
 
-## 1. Стенд
+## 1. The rig
 
 ```mermaid
 flowchart LR
-    B["bench<br/>pgbench · 4 ядра"] -->|запросы| P[("primary<br/>PostgreSQL 16 · 2 ядра")]
-    B -->|через пул| PB["PgBouncer<br/>transaction mode · 20 соединений"] --> P
-    P -->|поток WAL, async| R[("replica<br/>hot standby · 2 ядра")]
-    B -->|только чтение| R
+    B["bench<br/>pgbench · 4 cores"] -->|queries| P[("primary<br/>PostgreSQL 16 · 2 cores")]
+    B -->|through the pool| PB["PgBouncer<br/>transaction mode · 20 connections"] --> P
+    P -->|WAL stream, async| R[("replica<br/>hot standby · 2 cores")]
+    B -->|reads only| R
 ```
 
 | | |
 |---|---|
-| Машина | Apple M5, 10 ядер, Docker Desktop 28.5.2 (VM: 10 CPU, 8 ГБ) |
-| База | PostgreSQL 16.15, `shared_buffers = 1GB`, `max_connections = 100` |
-| Данные | 100 тыс. пользователей · 200 тыс. постов (~1 КБ) · **3 млн комментариев** (~290 Б); 150 тыс. из них на одном «вирусном» посте (горячий ключ) |
-| Нагрузка | `pgbench`, 30 с на прогон, лог каждой транзакции → p50/p95/p99 считает [`report.py`](report.py) |
-| Смесь чтений | пост 40 % · страница комментариев 40 % · лента автора 10 % · лента тега 10 % |
+| Machine | Apple M5, 10 cores, Docker Desktop 28.5.2 (VM: 10 CPUs, 8 GB) |
+| Database | PostgreSQL 16.15, `shared_buffers = 1GB`, `max_connections = 100` |
+| Data | 100 K users · 200 K posts (~1 KB) · **3 M comments** (~290 B); 150 K of them on one "viral" post (the hot key) |
+| Load | `pgbench`, 30 s per run, one log line per transaction → p50/p95/p99 computed by [`report.py`](report.py) |
+| Read mix | post 40 % · comment page 40 % · author feed 10 % · tag feed 10 % |
 
-Три версии схемы лежат рядом в одной базе, с **одинаковыми строками**:
+Three versions of the schema live side by side in one database, with **the same rows**:
 
-| Схема | Что это | Файл |
+| Schema | What it is | File |
 |---|---|---|
-| `v0` | «до»: таблицы и первичные ключи, больше ничего | [`sql/00_v0_naive.sql`](sql/00_v0_naive.sql) |
-| `v1` | `v0` + индексы под запросы | [`sql/02_v1_indexes.sql`](sql/02_v1_indexes.sql) |
-| `v2` | `v1` + комментарии разбиты на 16 партиций | [`sql/03_v2_partitioned.sql`](sql/03_v2_partitioned.sql) |
+| `v0` | "before": tables and primary keys, nothing else | [`sql/00_v0_naive.sql`](sql/00_v0_naive.sql) |
+| `v1` | `v0` + indexes for the queries | [`sql/02_v1_indexes.sql`](sql/02_v1_indexes.sql) |
+| `v2` | `v1` + comments split into 16 partitions | [`sql/03_v2_partitioned.sql`](sql/03_v2_partitioned.sql) |
 
-Так на каждом шаге меняется **одна** вещь.
+So each step changes **one** thing.
 
 ---
 
-## 2. Схема и индексы под нагрузку
+## 2. Schema and indexes for the workload
 
-Индексы выводятся из запросов, а не из таблиц. Правило: **сначала колонка равенства,
-потом колонка сортировки**.
+Indexes are derived from the queries, not from the tables. The rule: **the equality column first,
+then the sort column**.
 
-| Запрос API | SQL | Индекс | Тип |
+| API call | SQL | Index | Kind |
 |---|---|---|---|
-| `GetPost` | `WHERE id = ?` | первичный ключ | — |
-| `ListComments` | `WHERE post_id = ? AND id > курсор ORDER BY id LIMIT 20` | `comments (post_id, id)` | составной |
-| `ListPosts` по автору | `WHERE author_id = ? AND status = 'PUBLISHED' ORDER BY id DESC LIMIT 20` | `posts (author_id, id DESC) WHERE status = 'PUBLISHED'` | составной + partial |
-| `ListPosts` по тегу | `WHERE tag = ? ORDER BY post_id DESC LIMIT 20` | `post_tags (tag, post_id)` — первичный ключ | составной |
-| `CreateComment` (повтор) | уникальность ключа идемпотентности | `comments (author_id, idempotency_key)` | уникальный |
-| `Login` | `WHERE username = ?` | `users (username)` | уникальный |
+| `GetPost` | `WHERE id = ?` | primary key | — |
+| `ListComments` | `WHERE post_id = ? AND id > cursor ORDER BY id LIMIT 20` | `comments (post_id, id)` | composite |
+| `ListPosts` by author | `WHERE author_id = ? AND status = 'PUBLISHED' ORDER BY id DESC LIMIT 20` | `posts (author_id, id DESC) WHERE status = 'PUBLISHED'` | composite + partial |
+| `ListPosts` by tag | `WHERE tag = ? ORDER BY post_id DESC LIMIT 20` | `post_tags (tag, post_id)` — the primary key | composite |
+| `CreateComment` (retry) | idempotency key must be unique | `comments (author_id, idempotency_key)` | unique |
+| `Login` | `WHERE username = ?` | `users (username)` | unique |
 
-- **Partial-индекс** у ленты автора: черновики и удалённые посты никогда не попадают в ленту,
-  поэтому в индекс не идут.
-- **`likes`** уже имеет первичный ключ `(post_id, user_id)` — он же защита от двойного лайка.
+- **Partial index** for the author feed: drafts and deleted posts are never listed, so they are
+  not indexed.
+- **`likes`** already has the primary key `(post_id, user_id)`, which is also what stops a double
+  like.
 
 ---
 
-## 3. Планы запросов: EXPLAIN ANALYZE
+## 3. Query plans: EXPLAIN ANALYZE
 
-Главное число в плане — `Buffers`: сколько страниц по 8 КБ прочитано. Оно не зависит от прогрева
-кеша, в отличие от миллисекунд.
+The number to read in a plan is `Buffers`: how many 8 KB pages were touched. Unlike milliseconds,
+it does not depend on how warm the cache is.
 
-| Запрос | `v0`: план | страниц | время | `v1`: план | страниц | время |
+| Query | `v0`: plan | pages | time | `v1`: plan | pages | time |
 |---|---|--:|--:|---|--:|--:|
-| Страница комментариев | Parallel Seq Scan | 153 634 | 988 мс | Index Scan `(post_id, id)` | **19** | 0,09 мс |
-| Лента автора | Parallel Seq Scan | 33 408 | 81 мс | Index Scan (partial) | **9** | 0,06 мс |
-| Лента тега | Index Scan по PK + фильтр | 661 | 1,8 мс | Index Only Scan `post_tags` + 20 поисков по PK | **84** | 0,30 мс |
+| Comment page | Parallel Seq Scan | 153 634 | 988 ms | Index Scan `(post_id, id)` | **19** | 0.09 ms |
+| Author feed | Parallel Seq Scan | 33 408 | 81 ms | Index Scan (partial) | **9** | 0.06 ms |
+| Tag feed | Index Scan on the PK + filter | 661 | 1.8 ms | Index Only Scan `post_tags` + 20 PK lookups | **84** | 0.30 ms |
 
-**До** (`v0`, страница комментариев) — база читает всю таблицу, чтобы найти 13 строк:
+**Before** (`v0`, comment page) — the database reads the whole table to find 13 rows:
 
 ```
 Parallel Seq Scan on comments
   Filter: (post_id = 4242)
-  Rows Removed by Filter: 1071311         ← на каждого из 3 рабочих процессов
+  Rows Removed by Filter: 1071311         ← per each of 3 worker processes
   Buffers: shared hit=10873 read=142761
 ```
 
-**После** (`v1`):
+**After** (`v1`):
 
 ```
 Index Scan using comments_post_id_id_idx on comments
@@ -95,238 +96,241 @@ Index Scan using comments_post_id_id_idx on comments
   Buffers: shared hit=19
 ```
 
-### Три находки из планов
+### Three findings from the plans
 
-**① GIN-индекс по тегам не работает для ленты.** Сначала я планировал `GIN (tags)`. План показал,
-что планировщик его **игнорирует**: для `ORDER BY id DESC LIMIT 20` ему дешевле идти назад по
-первичному ключу и отбрасывать лишнее (`Rows Removed by Filter: 3784`). GIN умеет искать, но не
-умеет отдавать строки отсортированными. Индекс, который не используется, только замедляет запись, поэтому такие индексы удаляют. Решение — таблица `post_tags (tag, post_id)`:
-равенство по тегу, сортировка по `post_id`. Проверка воспроизводима: `explain.sh` строит GIN в
-транзакции, снимает план и откатывает ([`tag_feed_gin_v1.txt`](results/explain/tag_feed_gin_v1.txt)).
+**① A GIN index on tags does not work for the feed.** My first plan was `GIN (tags)`. The plan
+showed that the planner **ignores** it: for `ORDER BY id DESC LIMIT 20` it is cheaper to walk the
+primary key backwards and discard what does not match (`Rows Removed by Filter: 3784`). GIN can
+find rows but cannot return them sorted. An index that is never used only slows writes down, so
+such indexes get removed. The fix is a `post_tags (tag, post_id)` table: equality on the tag, sort
+by `post_id`. The check is reproducible: `explain.sh` builds the GIN index inside a transaction,
+records the plan and rolls back ([`tag_feed_gin_v1.txt`](results/explain/tag_feed_gin_v1.txt)).
 
-**② OFFSET на глубокой странице.** Вирусный пост, 150 тыс. комментариев, индекс один и тот же:
+**② OFFSET on a deep page.** The viral post, 150 K comments, the same index both times:
 
-| Способ | SQL | страниц | время |
+| Method | SQL | pages | time |
 |---|---|--:|--:|
-| OFFSET | `... ORDER BY id LIMIT 20 OFFSET 100000` | 63 141 | 1 393 мс |
-| Курсор (keyset) | `... AND id > 2000000 ORDER BY id LIMIT 20` | **18** | 0,14 мс |
+| OFFSET | `... ORDER BY id LIMIT 20 OFFSET 100000` | 63 141 | 1 393 ms |
+| Cursor (keyset) | `... AND id > 2000000 ORDER BY id LIMIT 20` | **18** | 0.14 ms |
 
-OFFSET честно читает 100 020 строк и выбрасывает 100 000. Курсор сразу встаёт в нужное место
-индекса. Поэтому в API пагинация только курсором.
+OFFSET really reads 100 020 rows and throws 100 000 away. A cursor lands directly on the right
+place in the index. That is why the API paginates with cursors only.
 
-**③ Цена партиций для запроса без ключа партиции** — в разделе 5.
+**③ The price of partitioning for a query without the partition key** — see section 5.
 
 ---
 
-## 4. Шаг A — индексы: до и после
+## 4. Step A — indexes: before and after
 
-16 клиентов, каждый шлёт следующий запрос сразу после ответа; смесь чтений из раздела 1.
+16 clients, each sends its next query as soon as the previous one returns; the read mix from
+section 1.
 
-| | запросов/с | p50 | p95 | p99 |
+| | queries/s | p50 | p95 | p99 |
 |---|--:|--:|--:|--:|
-| **`v0` все чтения** | **9** | 556 мс | 5 731 мс | **6 033 мс** |
-| `v0` страница комментариев | | 3 174 мс | 5 843 мс | 6 115 мс |
-| `v0` лента автора | | 685 мс | 1 197 мс | 1 200 мс |
-| `v0` пост (по PK) | | 4,7 мс | 21,6 мс | 26,8 мс |
-| **`v1` все чтения** | **27 564** | 0,47 мс | 1,35 мс | **2,00 мс** |
-| `v1` страница комментариев | | 0,49 мс | 1,38 мс | 2,07 мс |
-| `v1` лента автора | | 0,45 мс | 1,32 мс | 1,90 мс |
-| `v1` пост (по PK) | | 0,43 мс | 1,28 мс | 1,85 мс |
+| **`v0` all reads** | **9** | 556 ms | 5 731 ms | **6 033 ms** |
+| `v0` comment page | | 3 174 ms | 5 843 ms | 6 115 ms |
+| `v0` author feed | | 685 ms | 1 197 ms | 1 200 ms |
+| `v0` post (by PK) | | 4.7 ms | 21.6 ms | 26.8 ms |
+| **`v1` all reads** | **27 564** | 0.47 ms | 1.35 ms | **2.00 ms** |
+| `v1` comment page | | 0.49 ms | 1.38 ms | 2.07 ms |
+| `v1` author feed | | 0.45 ms | 1.32 ms | 1.90 ms |
+| `v1` post (by PK) | | 0.43 ms | 1.28 ms | 1.85 ms |
 
-**Откуда выигрыш.**
-- Страница комментариев: 153 тыс. страниц → 19. Это и есть ~3 000-кратная разница.
-- Запрос поста по первичному ключу **не менялся**, но тоже ускорился в 10 раз (p99 26,8 → 1,85 мс):
-  в `v0` оба ядра заняты полными сканами, и быстрый запрос стоит в очереди за медленными.
-  Один плохой запрос портит хвост всем остальным.
-- В `v0` за 30 с успело пройти только 293 запроса, поэтому его перцентили грубые. Разница в три
-  порядка от этого не зависит.
+**Where the gain comes from.**
+- Comment page: 153 K pages → 19. That is the ~3 000× difference.
+- The post lookup by primary key **did not change**, yet it also got 10× faster (p99 26.8 →
+  1.85 ms): in `v0` both cores are busy with full scans, and the fast query waits in line behind
+  the slow ones. One bad query ruins the tail for all the others.
+- In `v0` only 293 queries finished in 30 s, so its percentiles are coarse. A difference of three
+  orders of magnitude does not depend on that.
 
 ---
 
-## 5. Шаг B — партиционирование
+## 5. Step B — partitioning
 
-Комментарии разбиты на **16 хеш-партиций по `post_id`** — это будущий ключ шардинга.
-Запрос страницы комментариев всегда содержит `post_id`, поэтому планировщик идёт только в одну
-партицию (pruning):
+Comments are split into **16 hash partitions by `post_id`**, the planned shard key. A comment-page
+query always carries `post_id`, so the planner goes to one partition only (pruning):
 
 ```
-Index Scan using comments_p0_pkey on comments_p0      ← одна партиция из 16
+Index Scan using comments_p0_pkey on comments_p0      ← one partition out of 16
   Index Cond: (post_id = 4242)
   Buffers: shared hit=19
 ```
 
-**Скорость чтения** (`v1` против `v2`, одинаковый темп 3 000 запросов/с, 2 чередующихся прогона):
+**Read speed** (`v1` vs `v2`, the same fixed rate of 3 000 queries/s, 2 alternating rounds):
 
 | | p50 | p95 | p99 |
 |---|--:|--:|--:|
-| `v1` страница комментариев | 1,54 мс | 3,40 мс | 4,80 мс |
-| `v2` страница комментариев | 1,80 мс | 4,00 мс | 6,37 мс |
+| `v1` comment page | 1.54 ms | 3.40 ms | 4.80 ms |
+| `v2` comment page | 1.80 ms | 4.00 ms | 6.37 ms |
 
-**Партиции чтение не ускорили, а немного замедлили** (+0,3 мс на планирование среди 16 партиций).
-Это ожидаемо: индекс и так находит строку за 4 уровня дерева, деление таблицы на части этого не
-сокращает. Выигрыш партиций в другом:
+**Partitioning did not speed reads up; it slowed them slightly** (+0.3 ms of planning across 16
+partitions). That is expected: the index already finds a row in 4 tree levels, and cutting the
+table into pieces does not shorten that. The gain is elsewhere:
 
-| Что | `v1`, одна таблица | `v2`, одна партиция | Почему это важно |
+| What | `v1`, one table | `v2`, one partition | Why it matters |
 |---|--:|--:|---|
-| Индекс `(post_id, id)` | 90 МБ | 7,8 МБ | маленький индекс целиком помещается в память |
-| Таблица | 1 116 МБ | 67 МБ | |
-| `VACUUM` после удаления 5 % строк | 2,71 с | 0,10 с | обслуживание идёт по одной партиции и не трогает остальные |
-| `VACUUM` всех 16 партиций | — | 1,48 с | в сумме тоже быстрее |
-| Путь к шардам | — | готов | партицию целиком можно перенести на другой сервер |
+| `(post_id, id)` index | 90 MB | 7.8 MB | a small index fits in memory whole |
+| Table | 1 116 MB | 67 MB | |
+| `VACUUM` after deleting 5 % of rows | 2.71 s | 0.10 s | maintenance runs one partition at a time and leaves the rest alone |
+| `VACUUM` of all 16 partitions | — | 1.48 s | faster in total as well |
+| Path to shards | — | ready | a whole partition can be moved to another server |
 
-**Чем заплачено:**
+**What it cost:**
 
-| Цена | Цифра | Причина |
+| Cost | Number | Reason |
 |---|---|---|
-| Поиск комментария **только по `id`** (`DeleteComment`) | 7 страниц → 52 страницы; 0,08 → 0,38 мс | уникальный ключ обязан включать ключ партиции, поэтому первичный ключ стал `(post_id, id)`. Без `post_id` база проверяет все 16 партиций. Понадобился отдельный индекс по `id` |
-| Уникальность ключа идемпотентности | `(post_id, author_id, idempotency_key)` | по той же причине; повтор запроса всегда идёт к тому же посту, так что защита сохраняется |
+| Finding a comment **by `id` alone** (`DeleteComment`) | 7 pages → 52 pages; 0.08 → 0.38 ms | a unique key must contain the partition key, so the primary key became `(post_id, id)`. Without `post_id` the database checks all 16 partitions. It needed a separate index on `id` |
+| Idempotency-key uniqueness | `(post_id, author_id, idempotency_key)` | same reason; a retry always targets the same post, so the protection holds |
 
-**Вывод.** При 3 млн строк партиции **ещё не нужны** — это подтверждает обычный порядок:
-индексы, потом реплики, потом партиции. Они начнут окупаться, когда индекс перестанет помещаться
-в память (по оценке роста данных это ~2 ТБ). Но ключ лучше выбрать сейчас: его смена
-потом — это перезапись всей таблицы.
+**Conclusion.** At 3 M rows partitioning is **not needed yet** — which confirms the usual order:
+indexes, then replicas, then partitions. It starts paying off when the index no longer fits in
+memory (by the data-growth estimate, around 2 TB). But the key is better chosen now: changing it
+later means rewriting the whole table.
 
 ---
 
-## 6. Шаг C — пул соединений (PgBouncer)
+## 6. Step C — connection pooling (PgBouncer)
 
-Соединение PostgreSQL — это **отдельный процесс** операционной системы. Создавать его
-на каждый запрос дорого, а держать тысячи открытыми нельзя: лимит `max_connections = 100`.
-PgBouncer в режиме `transaction` держит 20 готовых соединений и выдаёт их клиентам на время одной
-транзакции.
+A PostgreSQL connection is a **separate operating-system process**. Creating one per request is
+expensive, and thousands cannot be kept open: the limit is `max_connections = 100`. PgBouncer in
+`transaction` mode keeps 20 ready connections and lends one to a client for the length of one
+transaction.
 
-| Опыт | Напрямую | Через PgBouncer |
+| Experiment | Direct | Through PgBouncer |
 |---|---|---|
-| **Новое соединение на каждый запрос**, 32 клиента | 529 запросов/с · подключение 7,5 мс · p99 67 мс | **2 187 запросов/с** · подключение 1,8 мс · p99 25 мс |
-| **500 клиентов одновременно** | **отказ:** `FATAL: sorry, too many clients already` | **15 613 запросов/с**, p95 40 мс, p99 48 мс |
+| **A new connection per query**, 32 clients | 529 queries/s · connect 7.5 ms · p99 67 ms | **2 187 queries/s** · connect 1.8 ms · p99 25 ms |
+| **500 clients at once** | **refused:** `FATAL: sorry, too many clients already` | **15 613 queries/s**, p95 40 ms, p99 48 ms |
 
-**Откуда выигрыш.** В первом опыте PostgreSQL на каждый запрос создаёт процесс и инициализирует
-его; PgBouncer только принимает TCP-соединение и отдаёт уже готовое. Во втором опыте 500 клиентов
-делят 20 реальных соединений: запросы длятся доли миллисекунды, поэтому 20 хватает.
+**Where the gain comes from.** In the first experiment PostgreSQL creates and initialises a
+process for every query; PgBouncer only accepts a TCP connection and hands over one that is
+already open. In the second, 500 clients share 20 real connections: queries take fractions of a
+millisecond, so 20 are enough.
 
-**Размер пула по закону Литтла:** занято = поток × время = 15 600/с × ~1 мс ≈ **16 соединений**.
-Пул 20 — в самый раз; 200 не дали бы ничего, кроме лишних процессов на двух ядрах.
+**Pool size by Little's law:** busy = rate × time = 15 600/s × ~1 ms ≈ **16 connections**. A pool
+of 20 is right; 200 would add nothing but extra processes on two cores.
 
-**Чем заплачено:** в режиме `transaction` нельзя полагаться на состояние сессии — `SET`,
-session advisory locks, `LISTEN`, временные таблицы. Клиенты ждут свободное соединение в очереди
-PgBouncer, отсюда p99 48 мс при 500 клиентах.
+**What it cost:** in `transaction` mode session state cannot be relied on — `SET`, session
+advisory locks, `LISTEN`, temporary tables. Clients wait for a free connection in PgBouncer's
+queue, hence the 48 ms p99 with 500 clients.
 
-> Для стенда авторизация внутри сети Docker — `trust`. С паролем SCRAM время подключения
-> съедал расчёт хеша **на стороне клиента** (одинаковый в обоих вариантах, 26 мс), и опыт
-> измерял не базу.
+> On this rig authentication inside the Docker network is `trust`. With SCRAM passwords the
+> connect time was dominated by hashing **on the client side** (the same 26 ms in both variants),
+> and the experiment was not measuring the database.
 
 ---
 
-## 7. Шаг D — реплика для чтения
+## 7. Step D — a read replica
 
-Реплика получает поток WAL от primary и отвечает на `SELECT` (hot standby). Запись она **не
-ускоряет**: каждая реплика применяет всё, что пишет primary.
+The replica receives the WAL stream from the primary and answers `SELECT` (hot standby). It does
+**not** speed writes up: every replica applies everything the primary writes.
 
-**Ёмкость чтения**, 64 клиента:
+**Read capacity**, 64 clients:
 
-| Куда идут чтения | запросов/с | p95 | p99 |
+| Where reads go | queries/s | p95 | p99 |
 |---|--:|--:|--:|
-| все 64 на primary | 19 216 | 7,22 мс | 11,87 мс |
-| 32 на primary + 32 на реплику | **31 634** | 4,58 мс | 7,43 мс |
+| all 64 on the primary | 19 216 | 7.22 ms | 11.87 ms |
+| 32 on the primary + 32 on the replica | **31 634** | 4.58 ms | 7.43 ms |
 
-**Откуда выигрыш.** Чтение упиралось в 2 ядра primary. Реплика — это ещё 2 ядра с собственной
-копией данных. Пропускная способность выросла в 1,65 раза (не в 2: часть ядер занимает сам
-генератор нагрузки и применение WAL).
+**Where the gain comes from.** Reads were limited by the primary's 2 cores. The replica is 2 more
+cores with its own copy of the data. Throughput grew 1.65× (not 2×: the load generator and WAL
+replay take some of the cores).
 
-**Отставание реплики (lag)** при 300 записях/с: медиана **0,6–1,9 мс**, максимум 110 мс. Значит,
-на реплику можно отправлять то, что терпит отставание: ленты и страницы комментариев. Сразу после
-своей записи автор читает с primary (read-your-writes).
+**Replication lag** at 300 writes/s: median **0.6–1.9 ms**, maximum 110 ms. So the replica can
+serve whatever tolerates lag: feeds and comment pages. Right after their own write an author reads
+from the primary (read-your-writes).
 
-### Что реплика сделала с записью — и почему этому результату нельзя верить
+### What the replica did to writes — and why this result cannot be trusted
 
-300 записей/с на primary + 32 читающих клиента:
+300 writes/s on the primary + 32 reading clients:
 
-| Чтения идут на | запись p50 | запись p95 | запись p99 |
+| Reads go to | write p50 | write p95 | write p99 |
 |---|--:|--:|--:|
-| primary | 3,65 мс | 7,39 мс | 11,96 мс |
-| реплику | **2,07 мс** | 189,62 мс | 826,54 мс |
-| реплику, контроль: `synchronous_commit = off` | 1,43 мс | 7,44 мс | 61,76 мс |
+| the primary | 3.65 ms | 7.39 ms | 11.96 ms |
+| the replica | **2.07 ms** | 189.62 ms | 826.54 ms |
+| the replica, control: `synchronous_commit = off` | 1.43 ms | 7.44 ms | 61.76 ms |
 
-Медиана записи улучшилась (primary освободился от чтений), а хвост **ухудшился**. Для асинхронной
-реплики это нелогично, поэтому я искал причину отдельными опытами:
+The write median improved (the primary was freed from reads), but the tail got **worse**. For an
+asynchronous replica that makes no sense, so I looked for the cause with separate experiments:
 
-| Опыт | Средняя задержка записи |
+| Experiment | Average write latency |
 |---|--:|
-| только запись | 2,5 мс |
-| запись + нагрузка CPU на ядрах реплики (без SQL) | 3,8 мс |
-| запись + чтение SQL с реплики | 27,6 мс |
-| то же, но без ожидания `fsync` (`synchronous_commit = off`) | **0,8 мс** |
+| writes only | 2.5 ms |
+| writes + CPU load on the replica's cores (no SQL) | 3.8 ms |
+| writes + SQL reads on the replica | 27.6 ms |
+| the same, without waiting for `fsync` (`synchronous_commit = off`) | **0.8 ms** |
 
-Всплески исчезают, как только `COMMIT` перестаёт ждать сброса журнала на диск. То есть медленным
-становится **`fsync` WAL**: на ноутбуке primary и реплика делят один виртуальный диск Docker.
-В продакшене они стоят на разных машинах с разными дисками. Это **ограничение стенда**, а не
-свойство реплик; вывод «реплика ухудшает запись» из этих цифр делать нельзя.
-`synchronous_commit` в проекте остаётся `on`: требование — не терять подтверждённые
-записи.
+The spikes vanish as soon as `COMMIT` stops waiting for the log to reach the disk. So what becomes
+slow is the **WAL `fsync`**: on a laptop the primary and the replica share one virtual Docker
+disk. In production they sit on different machines with different disks. This is a **limitation
+of the rig**, not a property of replicas; "a replica makes writes worse" cannot be concluded from
+these numbers. `synchronous_commit` stays `on` in the project: the requirement is to never lose an
+acknowledged write.
 
 ---
 
-## 8. Шаг E — цена индексов
+## 8. Step E — the price of indexes
 
-`INSERT` комментария, 8 клиентов:
+`INSERT` of a comment, 8 clients:
 
-| Схема | Индексов на таблице | вставок/с | p95 | p99 |
+| Schema | Indexes on the table | inserts/s | p95 | p99 |
 |---|---|--:|--:|--:|
-| `v0` | 1 (первичный ключ) | 14 264 | 0,86 мс | 1,63 мс |
-| `v1` | 3 | 9 587 | 1,97 мс | 3,32 мс |
-| `v2` (партиции) | 3 | 5 584 | 3,43 мс | 5,47 мс |
+| `v0` | 1 (primary key) | 14 264 | 0.86 ms | 1.63 ms |
+| `v1` | 3 | 9 587 | 1.97 ms | 3.32 ms |
+| `v2` (partitioned) | 3 | 5 584 | 3.43 ms | 5.47 ms |
 
-Каждая вставка обновляет каждый индекс, поэтому запись стала на треть медленнее. Для блога это
-правильный обмен: чтений в 40 раз больше, чем записей, а нужно всего ~500 записей/с —
-запас больше чем в 10 раз. Разница между `v1` и `v2` от прогона к прогону менялась (в одном из
-четырёх прогонов `v2` был быстрее), поэтому её я не трактую.
+Every insert updates every index, so writes became a third slower. For a blog this is the right
+trade: there are 40× more reads than writes, and only ~500 writes/s are needed — more than 10×
+headroom. The difference between `v1` and `v2` changed from run to run (in one run out of four
+`v2` was the faster one), so I do not interpret it.
 
 ---
 
-## 9. Итог: что брать в проект
+## 9. Summary: what goes into the project
 
 ```
-индексы   9 → 27 564 запросов/с          почти весь выигрыш
-реплика   19 216 → 31 634 запросов/с     ещё ×1,65 к чтению
-пул       500 клиентов вместо отказа
-партиции  не скорость, а обслуживание и путь к шардам
+indexes     9 → 27 564 queries/s          almost all of the gain
+replica     19 216 → 31 634 queries/s     another ×1.65 for reads
+pooling     500 clients instead of a refusal
+partitions  not speed, but maintenance and a path to shards
 ```
 
-| Решение | Брать? | Когда |
+| Decision | Take it? | When |
 |---|---|---|
-| Индексы под запросы + курсор вместо OFFSET | **да, сразу** | это 99,9 % выигрыша |
-| `post_tags` вместо GIN | **да** | исправление первоначального плана |
-| PgBouncer | **да, сразу** | как только подов больше, чем `max_connections / размер пула` |
-| Реплика для лент и комментариев | **да** | когда чтение упирается в CPU primary |
-| Партиции комментариев | **схему — сейчас, пользу — позже** | когда индекс перестанет помещаться в память |
+| Indexes for the queries + cursors instead of OFFSET | **yes, now** | this is 99.9 % of the gain |
+| `post_tags` instead of GIN | **yes** | a correction of the first plan |
+| PgBouncer | **yes, now** | as soon as there are more pods than `max_connections / pool size` |
+| A replica for feeds and comments | **yes** | when reads hit the primary's CPU |
+| Partitioned comments | **the schema now, the benefit later** | when the index no longer fits in memory |
 
-## 10. Ограничения
+## 10. Limitations
 
-- **Одна машина.** Primary, реплика и клиент делят диск и память ноутбука; из-за этого результат
-  по записи в разделе 7 непригоден, а абсолютные миллисекунды ниже, чем в сети.
-- **3 млн строк, а не миллиарды.** Данные почти целиком в памяти, поэтому партиции не показывают
-  выигрыша по чтению.
-- **`v0` измерен грубо:** 293 запроса за 30 секунд.
-- **Один прогон на шаг** (кроме партиций). Шаги A и C в финальной конфигурации запускались
-  дважды: направление совпало, числа отличались примерно на 10 %.
-- **Одна база вместо двух.** По дизайну посты и комментарии живут в разных базах; здесь они
-  рядом, внешних ключей между ними нет.
+- **One machine.** The primary, the replica and the client share the laptop's disk and memory;
+  that makes the write result in section 7 unusable and absolute milliseconds lower than over a
+  network.
+- **3 M rows, not billions.** The data is almost entirely in memory, so partitioning shows no
+  read gain.
+- **`v0` is measured coarsely:** 293 queries in 30 seconds.
+- **One run per step** (except partitioning). Steps A and C were run twice in the final
+  configuration: the direction matched, the numbers differed by about 10 %.
+- **One database instead of two.** By design posts and comments live in separate databases; here
+  they sit side by side, with no foreign keys between them.
 
-## 11. Как запустить
+## 11. Run it
 
-Нужны Docker Desktop и `python3`. Около 15 минут, ноутбук не должен засыпать:
+Needs Docker Desktop and `python3`. About 15 minutes; keep the laptop awake:
 
 ```bash
 ./run-all.sh
 ```
 
-Только планы запросов (данные уже загружены):
+Query plans only (data already loaded):
 
 ```bash
 ./explain.sh
 ```
 
-Остановить и удалить данные:
+Stop and delete the data:
 
 ```bash
 docker compose down -v

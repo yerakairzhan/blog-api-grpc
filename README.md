@@ -9,7 +9,7 @@ S3-compatible object storage · Docker Compose.
 
 > **Database tuning** for this API's data model — indexes, `EXPLAIN ANALYZE`, partitioning, a read
 > replica and connection pooling on PostgreSQL 16, with before/after p95/p99 — is in
-> [`db-tuning/`](db-tuning/) (write-up in Russian).
+> [`db-tuning/`](db-tuning/).
 
 ## One handler, two protocols
 
