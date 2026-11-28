@@ -7,6 +7,10 @@ A blog API in Go — accounts, profiles, posts, comments, likes and image upload
 **Stack:** Go 1.26 · [Connect-Go](https://connectrpc.com) · protobuf / buf · JWT · bcrypt ·
 S3-compatible object storage · Docker Compose.
 
+> **Database tuning** for this API's data model — indexes, `EXPLAIN ANALYZE`, partitioning, a read
+> replica and connection pooling on PostgreSQL 16, with before/after p95/p99 — is in
+> [`db-tuning/`](db-tuning/) (write-up in Russian).
+
 ## One handler, two protocols
 
 One generated Connect handler answers both protocols on the same path, so the comparison changes only
